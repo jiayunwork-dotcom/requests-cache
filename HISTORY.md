@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+✨ **New features:**
+* Add optional `safe_clear` clear barrier to `SQLiteCache`
+  * `clear()` becomes a logical deletion boundary: requests that started before the clear can no
+    longer write response bodies or redirect indexes when their responses arrive late
+  * Request generations are acquired before the first cache lookup and shared by redirects,
+    retries, 304 revalidations and `stale_while_revalidate` background refreshes
+  * Works across independent processes sharing one SQLite file and survives connection close/reopen
+  * Response body and redirect indexes are saved atomically in one transaction; disabled caches
+    keep their original behavior
+
 🪲 **Bugfixes:**
 * Fix `normalize_headers` not accepting header values in bytes
 * Fix inconsistency due to rounding in `CachedResponse.expires_unix` property

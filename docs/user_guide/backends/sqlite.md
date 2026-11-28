@@ -88,6 +88,61 @@ enabled with the `wal` option:
 >>> backend = SQLiteCache(wal=True)
 ```
 
+(safe-clear)=
+## Safe Clear Barrier
+By default, {py:meth}`.BaseCache.clear` drops the cache tables immediately. If a request was
+already in flight when the clear happened, its response can still be written to the cache
+afterwards, effectively "resurrecting" the just-cleared entry.
+
+The optional `safe_clear` barrier makes `clear()` a **logical deletion boundary** instead:
+```python
+>>> backend = SQLiteCache('http_cache.sqlite', safe_clear=True)
+>>> session = CachedSession(backend=backend)
+```
+
+### How it works
+* Before its first cache lookup, each outermost request acquires the current cache **generation**
+  from a persistent table (`clear_barrier`) stored inside the same database file.
+* A successful `clear()` deletes all response bodies and redirect indexes and increments the
+  generation in a single committed transaction. The database file itself is not erased or rebuilt.
+* A request keeps its acquired generation for its whole lifetime: internal redirects, retries,
+  304 conditional revalidations and `stale_while_revalidate` background refreshes all inherit it,
+  and never re-acquire a post-clear identity (including in a background thread).
+* When a response is finally written, the write transaction first takes a reserved write lock
+  (`BEGIN IMMEDIATE`) and only then re-checks the generation. If a `clear()` was committed after
+  the request started, the whole write — response body **and** every redirect index — is
+  discarded. The response is still returned to the caller; only the cache write is dropped.
+* Requests that start after the clear acquire the new generation and cache normally, including
+  new responses for the same cache keys. A discarded late write can never remove a result that a
+  post-clear request has already written.
+* The barrier is just an integer in the database, so it works across independent processes
+  sharing the same SQLite file, and survives the clearer closing and reopening the database.
+  Each `clear()` forms its own valid boundary; two consecutive clears produce two boundaries.
+* No write lock is held while waiting on the network, and `clear()` does not wait for in-flight
+  requests. If a process exits before a write or clear transaction commits, SQLite's rollback
+  guarantees that no half-finished change is visible after reopening.
+
+### Requirements and limitations
+* Every session (in every process) that opens the database must set `safe_clear=True`. A session
+  without the option bypasses the barrier and follows the original caching rules.
+* The barrier governs cache actions performed through {py:class}`.CachedSession` and the backend's
+  generation-aware {py:meth}`~.SQLiteCache.save_response` / {py:meth}`~.SQLiteCache.delete`.
+  Direct manipulation of the `responses` / `redirects` dict-like storages remains unguarded, as
+  before.
+* Clearing is logical: deleted rows remain as free pages inside the database file until SQLite
+  reuses them. Physical file size is not reclaimed (the default non-safe path may `VACUUM`).
+
+```python
+>>> # Typical pattern: hold a request across a clear, then release its late response
+>>> backend = SQLiteCache('http_cache.sqlite', safe_clear=True)
+>>> session = CachedSession(backend=backend)
+>>> # ... request starts (generation 0), another thread calls backend.clear() ...
+>>> # The late response is returned, but nothing is written back:
+>>> session.cache.contains(url=url)
+False
+>>> # A fresh request afterwards caches under generation 1 as usual
+```
+
 ## Hosting Services and Filesystem Compatibility
 There are some caveats to using SQLite with some hosting services, based on what kind of storage is
 available:

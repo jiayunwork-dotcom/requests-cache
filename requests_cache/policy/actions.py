@@ -60,6 +60,9 @@ class CacheActions(RichMixin):
 
     # Outputs
     cache_key: str = field(default=None, repr=False)
+    # Clear-barrier generation acquired before the first cache lookup; stays fixed for the whole
+    # request, including redirects, retries and background revalidations. None = barrier disabled.
+    cache_generation: Optional[int] = field(default=None, repr=False)
     error_504: bool = field(default=False)
     expire_after: ExpirationTime = field(default=None)
     send_request: bool = field(default=False)

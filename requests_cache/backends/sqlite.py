@@ -8,6 +8,7 @@
 import sqlite3
 import threading
 from contextlib import contextmanager
+from datetime import datetime
 from logging import getLogger
 from os import unlink
 from os.path import getsize, isfile
@@ -17,8 +18,10 @@ from time import sleep, time
 from typing import Collection, Iterator, List, Optional, Tuple, Type
 
 from platformdirs import user_cache_dir
+from requests import Response
 
 from .._utils import chunkify, get_valid_kwargs
+from ..cache_keys import redact_response
 from ..models.response import CachedResponse
 from ..policy import ExpirationTime
 from ..serializers import SerializerType, pickle_serializer
@@ -28,6 +31,11 @@ from .base import VT
 MEMORY_URI = 'file::memory:?cache=shared'
 SQLITE_MAX_VARIABLE_NUMBER = 999
 DEFAULT_WRITE_RETRIES = 3
+# Persistent table holding the current cache generation; the success of each clear() is recorded
+# here as a monotonically increasing generation, making clear() a logical deletion boundary even
+# for processes/connections that were already waiting on the network when the clear happened.
+BARRIER_TABLE = 'clear_barrier'
+BARRIER_ROW_KEY = 'generation'
 
 logger = getLogger(__name__)
 
@@ -47,6 +55,12 @@ class SQLiteCache(BaseCache):
             loss. See `pragma: synchronous <https://www.sqlite.org/pragma.html#pragma_synchronous>`_
             for details.
         wal: Use `Write Ahead Logging <https://sqlite.org/wal.html>`_, so readers do not block writers.
+        safe_clear: Enable a logical clear barrier. When enabled, :py:meth:`clear` is a generation
+            boundary: requests whose cache generation was acquired before a successful clear cannot
+            write any response body or redirect index afterwards, even if their response arrives
+            late. Requests that acquired their generation after the clear cache normally, including
+            new responses for the same cache keys. All sessions/processes sharing this database
+            must enable this option.
         kwargs: Additional keyword arguments for :py:func:`sqlite3.connect`
     """
 
@@ -54,17 +68,22 @@ class SQLiteCache(BaseCache):
         self,
         db_path: StrOrPath = 'http_cache',
         serializer: Optional[SerializerType] = None,
+        safe_clear: bool = False,
         **kwargs,
     ):
         super().__init__(cache_name=str(db_path), **kwargs)
         # Only override serializer if a non-None value is specified
         skwargs = {'serializer': serializer, **kwargs} if serializer else kwargs
-        self.responses: SQLiteDict = SQLiteDict(db_path, table_name='responses', **skwargs)
+        self.safe_clear = safe_clear
+        self.responses: SQLiteDict = SQLiteDict(
+            db_path, table_name='responses', safe_clear=safe_clear, **skwargs
+        )
         self.redirects: SQLiteDict = SQLiteDict(
             db_path,
             table_name='redirects',
             lock=self.responses._lock,
             serializer=None,
+            safe_clear=safe_clear,
             **kwargs,
         )
 
@@ -72,10 +91,158 @@ class SQLiteCache(BaseCache):
     def db_path(self) -> StrOrPath:
         return self.responses.db_path
 
-    def clear(self):
-        """Delete all items from the cache. If this fails due to a corrupted cache or other I/O
-        error, this will  attempt to delete the cache file and re-initialize.
+    def _get_connection(self) -> sqlite3.Connection:
+        """Get the shared SQLite connection, opening it first if needed"""
+        con = self.responses._connection
+        if con is None:
+            with self.responses.connection() as opened:
+                con = opened
+        return con
+
+    # Clear barrier (safe_clear)
+    # -------------------------
+
+    def acquire_generation(self) -> Optional[int]:
+        """Acquire the current cache generation for a request, before its first cache lookup.
+
+        Returns ``None`` when the clear barrier is disabled; otherwise the generation currently
+        persisted in the database, which stays fixed for the whole request (including redirects,
+        retries and background revalidations).
         """
+        if not self.safe_clear:
+            return None
+        with self.responses.connection() as con:
+            row = con.execute(
+                f'SELECT value FROM {BARRIER_TABLE} WHERE key=?', (BARRIER_ROW_KEY,)
+            ).fetchone()
+            return int(row[0]) if row else 0
+
+    def is_stale_generation(self, generation: Optional[int]) -> bool:
+        """Check whether a request's generation predates the latest successful clear.
+
+        ``None`` means the caller is not a barrier-tracked request (e.g. a direct backend call);
+        such calls are not considered stale and keep working without the barrier. All requests
+        dispatched through :py:class:`~.CachedSession` carry an explicit generation.
+        """
+        if not self.safe_clear or generation is None:
+            return False
+        with self.responses.connection() as con:
+            row = con.execute(
+                f'SELECT value FROM {BARRIER_TABLE} WHERE key=?', (BARRIER_ROW_KEY,)
+            ).fetchone()
+            current = int(row[0]) if row else 0
+        return generation < current
+
+    @contextmanager
+    def barrier_transaction(self, generation: Optional[int]) -> Iterator[bool]:
+        """Open a write transaction gated by the clear barrier.
+
+        Acquires a reserved write lock first (``BEGIN IMMEDIATE``) and only then compares the
+        request's generation against the barrier, so a clear committed between the request's
+        generation check and its write cannot be overwritten by a late write. Yields ``True`` if
+        the request is still allowed to write, ``False`` if it predates a clear and must drop the
+        write. No write lock is held while waiting on the network.
+        """
+        with self.responses._lock:
+            con = self._get_connection()
+            if not self.safe_clear:
+                yield True
+                con.commit()
+                return
+            # Ensure no implicit transaction (opened by an earlier DML statement) is pending
+            con.rollback()
+            con.execute('BEGIN IMMEDIATE')
+            try:
+                row = con.execute(
+                    f'SELECT value FROM {BARRIER_TABLE} WHERE key=?', (BARRIER_ROW_KEY,)
+                ).fetchone()
+                current = int(row[0]) if row else 0
+                # An explicit generation older than the barrier is rejected; an untracked caller
+                # (generation=None) is not barrier-gated and may write
+                allowed = generation is None or generation >= current
+                yield allowed
+                con.commit()
+            except BaseException:
+                con.rollback()
+                raise
+
+    def save_response(
+        self,
+        response: Response,
+        cache_key: Optional[str] = None,
+        expires: Optional[datetime] = None,
+        generation: Optional[int] = None,
+    ):
+        """Save a response to the cache, honoring the clear barrier when enabled.
+
+        The response body and all of its redirect indexes are written in a single transaction, so
+        a crash or a discarded (stale) write can never leave only half of them behind.
+        """
+        cache_key = cache_key or self.create_key(response.request)
+        if not self.safe_clear:
+            super().save_response(response, cache_key, expires)
+            return
+
+        cached_response = CachedResponse.from_response(response, expires=expires)
+        cached_response = redact_response(cached_response, self._settings.ignored_parameters)
+        redirect_keys = (
+            [self.create_key(r.request) for r in response.history]
+            if response.history and not cached_response.revalidated
+            else []
+        )
+        serialized = self.responses.serialize(cached_response)
+        with self.barrier_transaction(generation) as allowed:
+            if not allowed:
+                logger.debug(
+                    f'Discarding stale cache write for URL {response.url}; '
+                    'a clear() boundary was committed after this request started'
+                )
+                return
+            con = self.responses._connection
+            con.execute(
+                f'INSERT OR REPLACE INTO {self.responses.table_name} '
+                '(key, value, expires) VALUES (?, ?, ?)',
+                (cache_key, serialized, cached_response.expires_unix),
+            )
+            for redirect_key in redirect_keys:
+                con.execute(
+                    f'INSERT OR REPLACE INTO {self.redirects.table_name} (key, value, expires) '
+                    'VALUES (?, ?, NULL)',
+                    (redirect_key, cache_key),
+                )
+
+    def clear(self):
+        """Delete all items from the cache.
+
+        With ``safe_clear=True`` this is a logical deletion boundary: all responses and redirect
+        indexes are deleted and the persisted generation is incremented in one committed
+        transaction (the database file itself is not erased). Without the option the original
+        behavior applies, including rebuilding the database file if the cache is corrupted.
+        """
+        if not self.safe_clear:
+            self._clear_with_rebuild()
+            return
+
+        with self.responses._lock:
+            con = self._get_connection()
+            # Ensure no implicit transaction (opened by an earlier DML statement) is pending
+            con.rollback()
+            con.execute('BEGIN IMMEDIATE')
+            try:
+                con.execute(f'DELETE FROM {self.responses.table_name}')
+                con.execute(f'DELETE FROM {self.redirects.table_name}')
+                con.execute(
+                    f'INSERT INTO {BARRIER_TABLE} (key, value) VALUES (?, 1) '
+                    'ON CONFLICT(key) DO UPDATE SET value = value + 1',
+                    (BARRIER_ROW_KEY,),
+                )
+                con.commit()
+            except BaseException:
+                con.rollback()
+                raise
+
+    def _clear_with_rebuild(self):
+        """Original clear behavior: drop tables, and rebuild the cache file on failure"""
         try:
             super().clear()
         except Exception:
@@ -91,6 +258,7 @@ class SQLiteCache(BaseCache):
         *keys: str,
         expired: bool = False,
         vacuum: bool = True,
+        generation: Optional[int] = None,
         **kwargs,
     ):
         """Remove responses from the cache according one or more conditions.
@@ -99,8 +267,25 @@ class SQLiteCache(BaseCache):
             keys: Remove responses with these cache keys
             expired: Remove all expired responses
             vacuum: Vacuum the database after deleting responses to free up disk space
+            generation: Request generation acquired before the first cache lookup; when the clear
+                barrier is enabled, requests predating a clear() cannot delete newer entries
             kwargs: Additional keyword arguments for :py:meth:`BaseCache.delete`
         """
+        # Requests that started before a clear must not remove entries written by requests that
+        # started after it; silently drop the deletion instead.
+        if self.safe_clear and self.is_stale_generation(generation):
+            logger.debug('Discarding stale cache delete; a clear() boundary was committed')
+            return
+        self._delete(*keys, expired=expired, vacuum=vacuum, **kwargs)
+
+    def _delete(
+        self,
+        *keys: str,
+        expired: bool = False,
+        vacuum: bool = True,
+        **kwargs,
+    ):
+        """The original SQLite delete implementation, without generation checks"""
         # If deleting a single key, skip bulk delete + vacuum and ignore any KeyErrors
         if len(keys) == 1:
             try:
@@ -201,6 +386,7 @@ class SQLiteDict(BaseStorage):
         busy_timeout: Optional[int] = None,
         fast_save: bool = False,
         retries: Optional[int] = DEFAULT_WRITE_RETRIES,
+        safe_clear: bool = False,
         serializer: Optional[SerializerType] = pickle_serializer,
         use_cache_dir: bool = False,
         use_memory: bool = False,
@@ -221,6 +407,7 @@ class SQLiteDict(BaseStorage):
         self.fast_save = fast_save
         # Provisional option: number of times to retry writing if db is locked. Set to 0 to disable.
         self.retries = retries
+        self.safe_clear = safe_clear
         self.table_name = table_name
         self.wal = wal
         self.init_db()
@@ -243,6 +430,16 @@ class SQLiteDict(BaseStorage):
                 ')'
             )
             con.execute(f'CREATE INDEX IF NOT EXISTS expires_idx ON {self.table_name}(expires)')
+
+            # Persist the clear barrier alongside the cache tables; this survives connection
+            # closes and process restarts, and is never dropped by clear()
+            if self.safe_clear:
+                con.execute(
+                    f'CREATE TABLE IF NOT EXISTS {BARRIER_TABLE} ('
+                    '    key TEXT PRIMARY KEY,'
+                    '    value INTEGER NOT NULL'
+                    ')'
+                )
 
     @contextmanager
     def connection(self, commit=False) -> Iterator[sqlite3.Connection]:
@@ -375,6 +572,12 @@ class SQLiteDict(BaseStorage):
                 con.execute(statement, args)
 
     def clear(self):
+        # In safe-clear mode, delete rows instead of dropping the table; the persistent barrier
+        # table is shared and must survive, and callers rely on clear() being a logged boundary
+        if self.safe_clear:
+            with self._lock, self.connection(commit=True) as con:
+                con.execute(f'DELETE FROM {self.table_name}')
+            return
         with self._lock:
             with self.connection(commit=True) as con:
                 con.execute(f'DROP TABLE IF EXISTS {self.table_name}')

@@ -81,11 +81,20 @@ class BaseCache:
         except (AttributeError, KeyError):
             return default
 
+    def acquire_generation(self) -> None:
+        """Acquire the current cache generation for a request.
+
+        Only the SQLite backend with ``safe_clear=True`` tracks generations; other backends have
+        no clear barrier and always return ``None`` (equivalent to "no barrier in effect").
+        """
+        return None
+
     def save_response(
         self,
         response: Response,
         cache_key: Optional[str] = None,
         expires: Optional[datetime] = None,
+        generation: Optional[int] = None,
     ):
         """Save a response to the cache
 
@@ -93,6 +102,7 @@ class BaseCache:
             cache_key: Cache key for this response; will otherwise be generated based on request
             response: Response to save
             expires: Absolute expiration time for this response
+            generation: Clear-barrier generation for this request; ignored without a barrier
         """
         cache_key = cache_key or self.create_key(response.request)
         cached_response = CachedResponse.from_response(response, expires=expires)
@@ -162,6 +172,7 @@ class BaseCache:
         older_than: ExpirationTime = None,
         requests: Optional[Iterable[AnyRequest]] = None,
         urls: Optional[Iterable[str]] = None,
+        generation: Optional[int] = None,
     ):
         """Remove responses from the cache according one or more conditions.
 
@@ -172,6 +183,7 @@ class BaseCache:
             older_than: Remove responses older than this value, relative to ``response.created_at``
             requests: Remove matching responses, according to current request matching settings
             urls: Remove matching GET requests for the specified URL(s)
+            generation: Clear-barrier generation for this request; ignored without a barrier
         """
         delete_keys: List[str] = list(keys) if keys else []
         if urls:

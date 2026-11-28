@@ -12,6 +12,7 @@ from unittest.mock import patch
 import pytest
 from platformdirs import user_cache_dir
 
+from requests_cache import CachedSession
 from requests_cache.backends import BaseCache, SQLiteCache, SQLiteDict
 from requests_cache.backends.sqlite import MEMORY_URI
 from requests_cache.models import CachedResponse
@@ -446,3 +447,144 @@ class TestSQLiteCache(BaseCacheTest):
         if version_info >= (3, 12):
             pytest.xfail('Concurrent usage of SQLite backend is not yet supported on python 3.12')
         super().test_concurrency(iteration, executor_class)
+
+
+class TestSQLiteSafeClear:
+    """Storage-level tests for the safe_clear logical clear barrier"""
+
+    def init_cache(self, tmp_path, name='safe.sqlite'):
+        return SQLiteCache(str(tmp_path / name), safe_clear=True)
+
+    def test_barrier_table_created_and_persists(self, tmp_path):
+        cache = self.init_cache(tmp_path)
+        with cache.responses.connection() as con:
+            tables = {
+                row[0]
+                for row in con.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table'"
+                ).fetchall()
+            }
+        assert 'clear_barrier' in tables
+        # Initial generation is 0 even before any clear
+        assert cache.acquire_generation() == 0
+        cache.clear()
+        cache.close()
+
+        # Reopening keeps the barrier table and generation
+        reopened = self.init_cache(tmp_path)
+        assert reopened.acquire_generation() == 1
+        assert not reopened.is_stale_generation(1)
+        assert reopened.is_stale_generation(0)
+
+    def test_clear_is_logical_and_repeatable(self, tmp_path):
+        cache = self.init_cache(tmp_path)
+        cache.responses['k'] = CachedResponse()
+        cache.redirects['r'] = 'k'
+        cache.clear()
+        assert len(cache.responses) == 0
+        assert len(cache.redirects) == 0
+
+        # Consecutive clears each form a valid boundary; barrier table is never dropped
+        cache.clear()
+        assert cache.acquire_generation() == 2
+        with cache.responses.connection() as con:
+            tables = {
+                row[0]
+                for row in con.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table'"
+                ).fetchall()
+            }
+        assert {'responses', 'redirects', 'clear_barrier'} <= tables
+
+    def test_stale_write_dropped_inside_transaction(self, tmp_path):
+        """barrier_transaction rejects stale generations without touching newer entries"""
+        cache = self.init_cache(tmp_path)
+        assert cache.acquire_generation() == 0
+
+        # A request holding generation 0 is in flight; a clear bumps the generation to 1, then a
+        # newer request writes an entry that the old request must not be able to clobber
+        cache.clear()
+        cache.responses['new_key'] = self._make_cached_response(201)
+        assert cache.acquire_generation() == 1
+
+        # The old request's late write is rejected, and the newer entry survives
+        with cache.barrier_transaction(generation=0) as allowed:
+            assert allowed is False
+        assert cache.responses['new_key'].status_code == 201
+
+        # A request with the current generation may write (and overwrites same keys normally)
+        with cache.barrier_transaction(generation=1) as allowed:
+            assert allowed is True
+            con = cache.responses._connection
+            con.execute(
+                'INSERT OR REPLACE INTO responses (key, value, expires) VALUES (?, ?, NULL)',
+                ('another', cache.responses.serialize(self._make_cached_response(202))),
+            )
+        assert cache.responses['another'].status_code == 202
+
+    def test_save_response_atomic_with_redirects(self, tmp_path):
+        """Body and all redirect indexes commit in one transaction; stale gen saves neither"""
+        cache = self.init_cache(tmp_path)
+        response = self._make_real_response('mock://r', 'mock://t')
+
+        # Current generation: full save of body and redirect alias
+        cache.save_response(response, cache_key='target_key', generation=0)
+        assert 'target_key' in cache.responses
+        assert len(cache.redirects) == 1
+
+        # After a clear, a stale generation saves nothing at all
+        cache.clear()
+        assert len(cache.responses) == 0 and len(cache.redirects) == 0
+        cache.save_response(response, cache_key='target_key', generation=0)
+        assert len(cache.responses) == 0 and len(cache.redirects) == 0
+
+    @staticmethod
+    def _make_cached_response(status_code):
+        return CachedResponse(status_code=status_code)
+
+    @staticmethod
+    def _make_real_response(redirect_url, target_url):
+        """Build a real (serializable) redirect response via a mocked adapter"""
+        import requests_mock
+
+        session = CachedSession(backend=SQLiteCache(use_memory=True))
+        adapter = requests_mock.Adapter()
+        session.mount('mock://', adapter)
+        adapter.register_uri(
+            'GET', redirect_url, headers={'Location': target_url}, status_code=302
+        )
+        adapter.register_uri('GET', target_url, text='target body')
+        return session.get(redirect_url)
+
+    def test_delete_respects_generation(self, tmp_path):
+        """A stale request's delete must not remove a post-clear entry"""
+        cache = self.init_cache(tmp_path)
+        cache.responses['keep'] = CachedResponse()
+        cache.clear()
+        # Newer request (generation 1) repopulates the same key
+        cache.responses['keep'] = CachedResponse()
+
+        # Old request (generation 0) tries to delete; it must be dropped silently
+        cache.delete('keep', generation=0)
+        assert 'keep' in cache.responses
+
+        # A current-generation delete works normally
+        cache.delete('keep', generation=1)
+        assert 'keep' not in cache.responses
+
+    def test_disabled_backend_has_no_barrier(self, tmp_path):
+        """Without safe_clear the backend behaves exactly as before"""
+        cache = SQLiteCache(str(tmp_path / 'plain.sqlite'))
+        assert cache.acquire_generation() is None
+        assert cache.is_stale_generation(None) is False
+        cache.responses['k'] = CachedResponse()
+        cache.clear()  # Original DROP TABLE + vacuum path
+        assert len(cache.responses) == 0
+        with cache.responses.connection() as con:
+            tables = {
+                row[0]
+                for row in con.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table'"
+                ).fetchall()
+            }
+        assert 'clear_barrier' not in tables

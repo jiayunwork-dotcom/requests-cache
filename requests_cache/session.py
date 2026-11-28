@@ -2,7 +2,7 @@
 
 from contextlib import contextmanager, nullcontext
 from logging import getLogger
-from threading import RLock, Thread
+from threading import RLock, Thread, local
 from typing import TYPE_CHECKING, Iterable, MutableMapping, Optional, Union
 
 from requests import PreparedRequest
@@ -75,6 +75,10 @@ class CacheMixin(MIXIN_BASE):
             **kwargs,
         )
         self._lock = RLock()
+        # Clear-barrier state: the outermost send() in each thread acquires a cache generation
+        # before its first cache lookup; nested calls (HTTP redirects) inherit it, so the whole
+        # request shares one generation even though requests re-enters send() for each hop.
+        self._cache_generation_state = local()
 
         # If the mixin superclass is a custom Session, pass along any valid kwargs
         super().__init__(**get_valid_kwargs(super().__init__, kwargs))
@@ -208,10 +212,30 @@ class CacheMixin(MIXIN_BASE):
         request.headers = set_request_headers(
             request.headers, expire_after, only_if_cached, refresh, force_refresh
         )
+
+        # Acquire the request's clear-barrier generation, before the first cache lookup. Nested
+        # calls (redirects, which re-enter send()) inherit the outermost request's generation, so
+        # a clear() happening mid-redirect can't let an inner hop re-acquire a post-clear identity.
+        generation_stack = self._get_generation_stack()
+        is_outermost = not generation_stack
+        if is_outermost:
+            generation = self.cache.acquire_generation()
+            generation_stack.append(generation)
+        else:
+            generation = generation_stack[-1]
+
         actions = CacheActions.from_request(
             self.cache.create_key(request, **kwargs), request, self.settings
         )
+        actions.cache_generation = generation
 
+        try:
+            return self._send(request, actions, **kwargs)
+        finally:
+            if is_outermost:
+                generation_stack.pop()
+
+    def _send(self, request: PreparedRequest, actions: 'CacheActions', **kwargs) -> AnyResponse:
         # Attempt to fetch a cached response
         cached_response: Optional[CachedResponse] = None
         if not actions.skip_read:
@@ -234,11 +258,19 @@ class CacheMixin(MIXIN_BASE):
         # If the request has been filtered out and was previously cached, delete it
         if self.settings.filter_fn is not None and not self.settings.filter_fn(response):
             logger.debug(f'Deleting filtered response for URL: {response.url}')
-            self.cache.delete(actions.cache_key)
+            self.cache.delete(actions.cache_key, generation=actions.cache_generation)
             return response
 
         # Dispatch any hooks here, because they are removed during serialization
         return dispatch_hook('response', request.hooks, response, **kwargs)
+
+    def _get_generation_stack(self) -> list:
+        """Get (or initialize) this thread's stack of in-flight request generations"""
+        stack = getattr(self._cache_generation_state, 'stack', None)
+        if stack is None:
+            stack = []
+            self._cache_generation_state.stack = stack
+        return stack
 
     def _send_and_cache(
         self,
@@ -255,11 +287,21 @@ class CacheMixin(MIXIN_BASE):
         actions.update_from_response(response)
 
         if not actions.skip_write:
-            self.cache.save_response(response, actions.cache_key, actions.expires)
+            self.cache.save_response(
+                response,
+                actions.cache_key,
+                actions.expires,
+                generation=actions.cache_generation,
+            )
         elif cached_response is not None and response.status_code == 304:
             cached_response = actions.update_revalidated_response(response, cached_response)
             if not actions.skip_write:
-                self.cache.save_response(cached_response, actions.cache_key, actions.expires)  # type: ignore[unreachable]
+                self.cache.save_response(
+                    cached_response,
+                    actions.cache_key,
+                    actions.expires,
+                    generation=actions.cache_generation,
+                )  # type: ignore[unreachable]
             return cached_response
         else:
             logger.debug(f'Skipping cache write for URL: {request.url}')
@@ -296,7 +338,19 @@ class CacheMixin(MIXIN_BASE):
     def _resend_async(self, *args, **kwargs):
         """Send a non-blocking request to refresh a cached response"""
         logger.debug('Using stale response while revalidating')
-        thread = Thread(target=self._send_and_cache, args=args, kwargs=kwargs)
+        actions = args[1] if len(args) > 1 else kwargs.get('actions')
+        generation = getattr(actions, 'cache_generation', None)
+
+        def _resend_in_background():
+            # The background thread must keep the parent request's generation instead of
+            # re-acquiring a (possibly post-clear) one
+            self._get_generation_stack().append(generation)
+            try:
+                self._send_and_cache(*args, **kwargs)
+            finally:
+                self._get_generation_stack().pop()
+
+        thread = Thread(target=_resend_in_background)
         thread.start()
 
     def _handle_error(self, cached_response: CachedResponse, actions: CacheActions) -> AnyResponse:
