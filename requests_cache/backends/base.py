@@ -59,6 +59,8 @@ class BaseCache:
 
     def __init__(self, cache_name: str = DEFAULT_CACHE_NAME, **kwargs):
         self.cache_name = cache_name
+        # Set by backends that support keeping multiple Vary-qualified versions of a response
+        self.multi_version = False
         self.responses: BaseStorage[str, CachedResponse] = DictStorage()
         self.redirects: BaseStorage[str, str] = DictStorage()
         self._settings = CacheSettings()  # Init and public access is done in CachedSession
@@ -66,12 +68,19 @@ class BaseCache:
     # Main cache operations
     # ---------------------
 
-    def get_response(self, key: str, default=None) -> Optional[CachedResponse]:
+    def get_response(
+        self,
+        key: str,
+        default=None,
+        request_headers: Optional[MutableMapping[str, str]] = None,
+    ) -> Optional[CachedResponse]:
         """Retrieve a response from the cache, if it exists
 
         Args:
             key: Cache key for the response
             default: Value to return if `key` is not in the cache
+            request_headers: Request headers used to select a ``Vary``-qualified version, in
+                backends with ``multi_version`` enabled; ignored otherwise
         """
         try:
             response = self.responses.get(key)
@@ -95,6 +104,7 @@ class BaseCache:
         cache_key: Optional[str] = None,
         expires: Optional[datetime] = None,
         generation: Optional[int] = None,
+        request_headers: Optional[MutableMapping[str, str]] = None,
     ):
         """Save a response to the cache
 
@@ -103,6 +113,8 @@ class BaseCache:
             response: Response to save
             expires: Absolute expiration time for this response
             generation: Clear-barrier generation for this request; ignored without a barrier
+            request_headers: Request headers as sent before conditional validation headers were
+                added; used to select a ``Vary``-qualified version in multi-version mode
         """
         cache_key = cache_key or self.create_key(response.request)
         cached_response = CachedResponse.from_response(response, expires=expires)

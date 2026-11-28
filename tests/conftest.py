@@ -32,6 +32,7 @@ from timeout_decorator import timeout
 from requests_cache import (
     ALL_METHODS,
     CachedSession,
+    SQLiteCache,
     install_cache,
     uninstall_cache,
     utcnow,
@@ -96,6 +97,7 @@ MOCKED_URL_REDIRECT_TARGET = 'http+mock://requests-cache.com/redirect_target'
 MOCKED_URL_VARY = 'http+mock://requests-cache.com/vary'
 MOCKED_URL_VARY_REDIRECT = 'http+mock://requests-cache.com/vary-redirect'
 MOCKED_URL_VARY_REDIRECT_TARGET = 'http+mock://requests-cache.com/vary-redirect-target'
+MOCKED_URL_VARY_ETAG = 'http+mock://requests-cache.com/vary-etag'
 MOCKED_URL_404 = 'http+mock://requests-cache.com/nonexistent'
 MOCKED_URL_500 = 'http+mock://requests-cache.com/answer?q=this-statement-is-false'
 MOCKED_URL_200_404 = 'http+mock://requests-cache.com/200-404'
@@ -157,6 +159,67 @@ def tempfile_session(tempfile_path) -> CachedSession:
         backend='sqlite',
         allowable_methods=ALL_METHODS,
     )
+
+
+@pytest.fixture(scope='function')
+def multi_version_session(tempfile_path) -> CachedSession:
+    """Get a CachedSession using a temporary SQLite db in multi-version (Vary) mode"""
+    session = CachedSession(
+        backend=SQLiteCache(tempfile_path, multi_version=True),
+        allowable_methods=ALL_METHODS,
+    )
+    yield mount_mock_adapter(session)
+    session.close()
+
+
+@pytest.fixture(scope='function')
+def vary_adapter(multi_version_session):
+    """A mock adapter for ``MOCKED_URL_VARY`` that echoes the request's ``Accept`` header, plus a
+    mutable ``state`` dict to change the response between requests.
+
+    * ``state['vary']``: Vary header value to send (``None`` for no Vary header)
+    * ``state['body']``: response body (a ``{accept}`` placeholder is substituted)
+    * ``state['etag']``: ETag header value, if any
+    * ``state['conditional_304']``: when true, a request whose ``If-None-Match`` matches
+      ``state['etag']`` gets a 304 (with ``state['vary']`` if ``state['vary_304']`` is None,
+      otherwise with ``state['vary_304']``); any other request gets a normal 200
+    """
+    adapter = multi_version_session.mock_adapter
+    state = {
+        'vary': 'Accept',
+        'vary_304': None,
+        'body': None,
+        'etag': None,
+        'conditional_304': False,
+        # When true, even an unconditional request gets a 304 (with this Vary set)
+        'always_304': False,
+    }
+
+    def callback(request, context):
+        context.headers.clear()
+        accept = request.headers.get('Accept')
+        context.headers['Content-Type'] = 'text/plain'
+        if state['etag'] is not None:
+            context.headers['ETag'] = state['etag']
+        if state['always_304'] or (
+            state['conditional_304']
+            and state['etag'] is not None
+            and request.headers.get('If-None-Match') == state['etag']
+        ):
+            if state['vary_304'] is not None:
+                context.headers['Vary'] = state['vary_304']
+            elif state['vary'] is not None:
+                context.headers['Vary'] = state['vary']
+            context.status_code = 304
+            return ''
+        if state['vary'] is not None:
+            context.headers['Vary'] = state['vary']
+        context.status_code = 200
+        body = state['body']
+        return body.format(accept=accept) if isinstance(body, str) else f'body: {accept}'
+
+    adapter.register_uri('GET', MOCKED_URL_VARY, text=callback)
+    return state
 
 
 @pytest.fixture(scope='function')

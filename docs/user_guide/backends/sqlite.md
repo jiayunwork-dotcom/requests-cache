@@ -143,6 +143,84 @@ False
 >>> # A fresh request afterwards caches under generation 1 as usual
 ```
 
+(multi-version)=
+## Multi-Version (`Vary`) Cache
+Normally, a request key maps to a single cached response. When an origin serves several
+representations of the same URL based on request headers (content negotiation), each response is
+qualified by a `Vary` header. Without multi-version mode, alternating between two such
+representations makes them overwrite each other: each request stores its own response, and the
+next one for the other representation is a cache miss.
+
+The optional `multi_version` mode keeps every `Vary`-qualified version of a response instead:
+```python
+>>> backend = SQLiteCache('http_cache.sqlite', multi_version=True)
+>>> session = CachedSession(backend=backend)
+>>> session.get(url, headers={'Accept': 'application/json'})  # sent once
+>>> session.get(url, headers={'Accept': 'text/plain'})        # sent once, does not evict the above
+>>> session.get(url, headers={'Accept': 'application/json'}).from_cache
+True
+>>> session.get(url, headers={'Accept': 'text/plain'}).from_cache
+True
+```
+
+### How versions are matched
+* These are the same request key as usual, so redirects, expiration, `filter_fn`, and the other
+  matching settings still apply.
+* Only direct `GET` `200` responses are eligible, under the same caching rules as the default
+  behavior. Each version is identified by the request headers named in the response's `Vary`
+  header.
+* Field names are case-insensitive, and their order and duplicates are ignored. Values are
+  compared **verbatim** (not normalized like `match_headers`). An absent header is a distinct
+  version from a header present with an empty value.
+* A response without `Vary` belongs to the empty set of headers.
+* Multiple versions with the same set of `Vary` header names coexist. For the same version, the
+  later committed `200` replaces the earlier one.
+* The request headers used for matching are those the library received, **before** it adds
+  conditional request headers (`If-None-Match` / `If-Modified-Since`) for revalidation.
+
+### When the origin changes its `Vary` set
+A version is only valid under the `Vary` set that was in effect when it was stored. If a new
+response has a different set (including a different set of names), every version from the old
+group is invalidated at the same time as the new set and new version take effect. A `Vary: *`
+response also invalidates the old group, and the body itself is not stored.
+
+All of these state changes are committed in one SQLite transaction. When multiple
+processes/connections share the database file, the commit order decides: every session reads the
+group written last, and that survives closing and reopening the database.
+
+### Revalidation
+A version is only used for revalidation (sending its `ETag` / `Last-Modified`) when it matches the
+request's `Vary` headers. A `Vary` mismatch is a plain cache miss: the other version's validators
+are not reused, and a `only_if_cached` / read-only request gets the library's normal "not cached"
+response (a `504`).
+
+A `304` without a `Vary` header keeps the selected set. A `304` with the same set may be merged, but
+the merge is only written back if the selected record is still the exact revision that was read.
+
+If a `304` changes the set (or has `Vary: *`), the whole old group is invalidated only when the
+selected revision is still valid. In that case, and also when the selected revision was replaced
+or deleted while the `304` was in flight, the request is sent once more **without** the conditional
+headers. The retried `200` is processed like any other new response; if the retry also returns a
+`304`, that `304` is returned directly.
+
+Background revalidation (`stale_while_revalidate`) follows the same rules. No database write lock
+is held while a request is waiting on the network.
+
+### Redirects, refresh, and clearing
+* Once a request follows a redirect, every later hop bypasses the cache. The whole chain is
+  neither stored nor given a redirect alias.
+* Normal reads, `refresh` / `force_refresh`, and the backend's `clear()` all operate on the same
+  versions. `clear()` removes every group and version.
+* The {ref}`safe-clear` barrier still applies: a response whose request started before a `clear()`
+  cannot write a version afterwards.
+* Sessions that don't enable `multi_version` keep the original single-response behavior.
+
+```{warning}
+The mode uses dedicated tables in the same SQLite file. Every session (in every process) that
+opens that file must enable `multi_version=True`, and the file should not be shared with a session
+that uses the default single-version mode.
+```
+
 ## Hosting Services and Filesystem Compatibility
 There are some caveats to using SQLite with some hosting services, based on what kind of storage is
 available:

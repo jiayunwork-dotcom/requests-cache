@@ -63,6 +63,11 @@ class CacheActions(RichMixin):
     # Clear-barrier generation acquired before the first cache lookup; stays fixed for the whole
     # request, including redirects, retries and background revalidations. None = barrier disabled.
     cache_generation: Optional[int] = field(default=None, repr=False)
+    # Multi-version mode: set on a redirect hop so it bypasses the cache entirely
+    bypass_cache: bool = field(default=False, repr=False)
+    # Request-level write decision, before any response was processed (used by the multi-version
+    # unconditional retry)
+    _request_skip_write: bool = field(default=False, repr=False)
     error_504: bool = field(default=False)
     expire_after: ExpirationTime = field(default=None)
     send_request: bool = field(default=False)
@@ -79,6 +84,11 @@ class CacheActions(RichMixin):
     _only_if_cached: bool = field(default=False, repr=False)
     _refresh: bool = field(default=False, repr=False)
     _request: PreparedRequest = field(default=None, repr=False)
+    # Request headers as they were before any conditional revalidation headers were added; used by
+    # the multi-version cache mode so Vary versions are matched against the original request
+    _request_headers_before_validation: Optional[CaseInsensitiveDict] = field(
+        default=None, repr=False
+    )
     _stale_if_error: Union[bool, ExpirationTime] = field(default=None, repr=False)
     _stale_while_revalidate: Union[bool, ExpirationTime] = field(default=None, repr=False)
     _validation_headers: Dict[str, str] = field(factory=dict, repr=False)
@@ -136,13 +146,47 @@ class CacheActions(RichMixin):
             only_if_cached=only_if_cached,
             refresh=refresh,
             request=request,
+            request_headers_before_validation=CaseInsensitiveDict(request.headers or {}),
             settings=settings,
             skip_read=any(read_criteria.values()),
             skip_write=directives.no_store,
+            request_skip_write=directives.no_store,
             stale_if_error=stale_if_error,
             stale_while_revalidate=stale_while_revalidate,
         )
         return actions
+
+    def reset_write_flags(self):
+        """Restore the write decision to the request-level value, discarding any write/expiration
+        decision made from a response that is not being stored (a 304 that triggered a retry).
+        """
+        self.skip_write = self._request_skip_write
+        self.expire_after = coalesce(
+            self._directives.max_age,
+            get_url_expiration(self._request.url, self._settings.urls_expire_after),
+            self._settings.expire_after,
+        )
+
+    @property
+    def request_headers_before_validation(self) -> CaseInsensitiveDict:
+        """Request headers as they were before requests-cache added any conditional validation
+        headers (``If-None-Match`` / ``If-Modified-Since``)."""
+        if self._request_headers_before_validation is not None:
+            return self._request_headers_before_validation
+        return CaseInsensitiveDict(self._request.headers or {})
+
+    def strip_validation_headers(self, request: PreparedRequest) -> PreparedRequest:
+        """Return a copy of the request with any conditional headers added by requests-cache
+        removed, restoring the original value of any header the caller had already set.
+        """
+        request = request.copy()
+        before = self.request_headers_before_validation
+        for key in self._validation_headers:
+            if key in before:
+                request.headers[key] = before[key]
+            else:
+                request.headers.pop(key, None)
+        return request
 
     @property
     def expires(self) -> Optional[datetime]:

@@ -11,6 +11,16 @@
   * Works across independent processes sharing one SQLite file and survives connection close/reopen
   * Response body and redirect indexes are saved atomically in one transaction; disabled caches
     keep their original behavior
+* Add optional `multi_version` mode to `SQLiteCache` to keep multiple `Vary`-qualified versions of
+  a response for the same request key
+  * Versions are matched by the `Vary` request headers, with case-insensitive names and verbatim
+    values; a missing header differs from an empty one
+  * A changed `Vary` set (or `Vary: *`) atomically invalidates all old versions and takes effect
+    with the new one; the state is shared by all processes using the file
+  * Only matching versions are used for revalidation; `304` merges are guarded by the selected
+    revision, and a changed set or superseded revision triggers one unconditional retry
+  * Redirect chains bypass the cache, and the `safe_clear` barrier still applies
+  * Disabled sessions keep the original single-response behavior
 
 🪲 **Bugfixes:**
 * Fix `normalize_headers` not accepting header values in bytes

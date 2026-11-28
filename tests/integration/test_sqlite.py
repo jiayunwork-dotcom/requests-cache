@@ -1,3 +1,4 @@
+import json
 import os
 import pickle
 import sqlite3
@@ -10,11 +11,13 @@ from threading import Thread
 from unittest.mock import patch
 
 import pytest
+import requests
 from platformdirs import user_cache_dir
 
 from requests_cache import CachedSession
 from requests_cache.backends import BaseCache, SQLiteCache, SQLiteDict
 from requests_cache.backends.sqlite import MEMORY_URI
+from requests_cache.backends.vary import vary_set_key
 from requests_cache.models import CachedResponse
 from requests_cache.policy import utcnow
 from tests.conftest import N_ITERATIONS, skip_pypy
@@ -588,3 +591,93 @@ class TestSQLiteSafeClear:
                 ).fetchall()
             }
         assert 'clear_barrier' not in tables
+
+
+class TestSQLiteMultiVersion:
+    """Integration tests for the SQLite multi-version (Vary) cache mode, using the shared
+    requests-mock fixtures."""
+
+    def init_session(self, tmp_path, name='mv.sqlite', **kwargs):
+        backend = SQLiteCache(str(tmp_path / name), multi_version=True, **kwargs)
+        return CachedSession(backend=backend, allowable_methods=['GET'])
+
+    def test_vary_versions_coexist_and_persist(self, tmp_path):
+        session = self.init_session(tmp_path)
+        from tests.conftest import MOCKED_URL_VARY, mount_mock_adapter
+
+        mount_mock_adapter(session)
+        h_json = {'Accept': 'application/json'}
+        h_text = {'Accept': 'text/plain'}
+
+        assert session.get(MOCKED_URL_VARY, headers=h_json).from_cache is False
+        assert session.get(MOCKED_URL_VARY, headers=h_text).from_cache is False
+        session.close()
+
+        reopened = self.init_session(tmp_path)
+        mount_mock_adapter(reopened)
+        # Both versions are still present after reopening the database file
+        assert reopened.get(MOCKED_URL_VARY, headers=h_json).from_cache is True
+        assert reopened.get(MOCKED_URL_VARY, headers=h_text).from_cache is True
+        reopened.close()
+
+    def test_disabled_sessions_use_original_behavior(self, tmp_path):
+        """A session without multi_version on the same file is unaffected (single response)"""
+        backend = SQLiteCache(str(tmp_path / 'plain.sqlite'))
+        session = CachedSession(backend=backend)
+        from tests.conftest import MOCKED_URL_VARY, mount_mock_adapter
+
+        mount_mock_adapter(session)
+        session.get(MOCKED_URL_VARY, headers={'Accept': 'application/json'})
+        # Default behavior: alternating the header overwrites and misses
+        assert session.get(MOCKED_URL_VARY, headers={'Accept': 'text/plain'}).from_cache is False
+        assert backend.multi_version is False
+
+    def test_shared_processes_commit_order(self, tmp_path):
+        """Two processes sharing the file: the later committed Vary set is the final one"""
+        import multiprocessing as mp
+
+        db_path = str(tmp_path / 'shared.sqlite')
+        barrier = mp.Barrier(2)
+        processes = [
+            mp.Process(
+                target=_write_variant_in_process,
+                args=(db_path, 'Accept', 'Accept', 'json', barrier),
+            ),
+            mp.Process(
+                target=_write_variant_in_process,
+                args=(db_path, 'Accept-Language', 'Accept-Language', 'en', barrier),
+            ),
+        ]
+        for p in processes:
+            p.start()
+        for p in processes:
+            p.join(30)
+
+        backend = SQLiteCache(db_path, multi_version=True)
+        group = backend.get_vary_group(backend.create_key(requests.Request('GET', 'mock://x/v')))
+        # One of the two groups won; it is persisted and internally consistent
+        assert group in (vary_set_key(['accept']), vary_set_key(['accept-language']))
+        versions = list(backend.responses.keys())
+        assert len(versions) == 1
+        # The stored version's field name matches the recorded Vary set
+        variant = json.loads(versions[0].split('\x1e', 1)[1])
+        assert [entry[0] for entry in variant] == json.loads(group)
+
+
+def _write_variant_in_process(db_path, vary, header_name, header_value, barrier):
+    """Module-level worker so it can be pickled by multiprocessing"""
+    import requests_mock
+
+    backend = SQLiteCache(db_path, multi_version=True)
+    session = CachedSession(backend=backend)
+    adapter = requests_mock.Adapter()
+    session.mount('mock://', adapter)
+
+    def callback(request, context):
+        context.headers['Vary'] = vary
+        return f'{vary}:{header_value}'
+
+    adapter.register_uri('GET', 'mock://x/v', text=callback)
+    barrier.wait(10)
+    session.get('mock://x/v', headers={header_name: header_value}, force_refresh=True)
+    session.close()

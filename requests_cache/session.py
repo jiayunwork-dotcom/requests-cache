@@ -11,6 +11,7 @@ from requests.hooks import dispatch_hook
 
 from ._utils import get_valid_kwargs, patch_form_boundary
 from .backends import BackendSpecifier, StrOrPath, init_backend
+from .backends.vary import parse_vary, vary_set_key
 from .models import AnyResponse, CachedResponse, OriginalResponse
 from .policy import (
     DEFAULT_CACHE_NAME,
@@ -228,6 +229,10 @@ class CacheMixin(MIXIN_BASE):
             self.cache.create_key(request, **kwargs), request, self.settings
         )
         actions.cache_generation = generation
+        # Multi-version mode: a redirect hop (a nested send() from resolve_redirects()) must bypass
+        # the cache entirely, so the whole chain is neither read, stored, nor given an alias
+        if self.cache.multi_version and not is_outermost:
+            actions.bypass_cache = True
 
         try:
             return self._send(request, actions, **kwargs)
@@ -236,10 +241,19 @@ class CacheMixin(MIXIN_BASE):
                 generation_stack.pop()
 
     def _send(self, request: PreparedRequest, actions: 'CacheActions', **kwargs) -> AnyResponse:
+        # Multi-version mode: a redirect hop bypasses the cache completely
+        if actions.bypass_cache:
+            return self._send_and_cache_multi_version(request, actions, **kwargs)
+
         # Attempt to fetch a cached response
         cached_response: Optional[CachedResponse] = None
         if not actions.skip_read:
-            cached_response = self.cache.get_response(actions.cache_key)
+            cached_response = self.cache.get_response(
+                actions.cache_key, request_headers=actions.request_headers_before_validation
+            )
+        if self.cache.multi_version:
+            return self._send_multi_version(request, actions, cached_response, **kwargs)
+
         actions.update_from_cached_response(cached_response, self.cache.create_key, **kwargs)
 
         # Handle missing and expired responses based on settings and headers
@@ -263,6 +277,183 @@ class CacheMixin(MIXIN_BASE):
 
         # Dispatch any hooks here, because they are removed during serialization
         return dispatch_hook('response', request.hooks, response, **kwargs)
+
+    def _send_multi_version(
+        self,
+        request: PreparedRequest,
+        actions: CacheActions,
+        cached_response: Optional[CachedResponse],
+        **kwargs,
+    ) -> AnyResponse:
+        """Handle a request when the backend is in multi-version (``Vary``) mode.
+
+        A response is only eligible if a version matching this request's Vary headers was found.
+        A Vary mismatch is a plain cache miss; it never revalidates, falls back, or deletes another
+        version. A selected version may be revalidated with its ETag or Last-Modified.
+        """
+        # The backend already selected a version by Vary, so no secondary Vary check is needed here
+        actions.update_from_cached_response(cached_response, **kwargs)
+
+        if actions.error_504:
+            response: AnyResponse = get_504_response(request)
+        elif actions.resend_async:
+            # The background revalidation follows the multi-version 304 rules in its own thread
+            self._resend_async(
+                request,
+                actions,
+                cached_response,
+                _background_send=self._send_and_cache_multi_version,
+                **kwargs,
+            )
+            response = cached_response  # type: ignore
+        elif actions.resend_request:
+            response = self._resend_multi_version(request, actions, cached_response, **kwargs)
+        elif actions.send_request:
+            response = self._send_and_cache_multi_version(
+                request, actions, cached_response, **kwargs
+            )
+        else:
+            response = cached_response  # type: ignore  # Guaranteed by update_from_cached_response
+
+        if self.settings.filter_fn is not None and not self.settings.filter_fn(response):
+            logger.debug(f'Deleting filtered response for URL: {response.url}')
+            # Only remove this request's version, never another variant in the same group
+            self.cache.delete_vary_version(
+                actions.cache_key,
+                actions.request_headers_before_validation,
+                generation=actions.cache_generation,
+            )
+            return response
+
+        return dispatch_hook('response', request.hooks, response, **kwargs)
+
+    def _send_and_cache_multi_version(
+        self,
+        request: PreparedRequest,
+        actions: CacheActions,
+        cached_response: Optional[CachedResponse] = None,
+        **kwargs,
+    ) -> AnyResponse:
+        """Send a new request and store the response as a version in its Vary group"""
+        request = actions.update_request(request)
+        response = super().send(request, **kwargs)
+        actions.update_from_response(response)
+
+        if actions.bypass_cache:
+            return OriginalResponse.wrap_response(response, actions)
+        # A 304 reached after following a redirect is not merged; redirect chains bypass the cache
+        if response.status_code == 304 and cached_response is not None and not response.history:
+            return self._handle_304(request, response, actions, cached_response, **kwargs)
+        if not actions.skip_write:
+            self.cache.save_response(
+                response,
+                actions.cache_key,
+                actions.expires,
+                generation=actions.cache_generation,
+                request_headers=actions.request_headers_before_validation,
+            )
+        else:
+            logger.debug(f'Skipping cache write for URL: {request.url}')
+        return OriginalResponse.wrap_response(response, actions)
+
+    def _handle_304(
+        self,
+        request: PreparedRequest,
+        response: AnyResponse,
+        actions: CacheActions,
+        cached_response: CachedResponse,
+        **kwargs,
+    ) -> AnyResponse:
+        """Merge a 304 revalidation into the selected version, or resend unconditionally if the
+        server changed the Vary set (or ``Vary: *``) or the selected revision is no longer current.
+        """
+        group_key = actions.cache_key
+        selected_set = getattr(cached_response, 'vary_set', None)
+        revision = getattr(cached_response, 'vary_revision', None)
+        vkey = getattr(cached_response, 'vary_variant_key', None)
+        generation = actions.cache_generation
+
+        vary_value = response.headers.get('Vary')
+        if vary_value is not None:
+            names, is_any = parse_vary(vary_value)
+            new_set = vary_set_key(names)
+            if is_any or new_set != selected_set:
+                # The selection changed. Invalidate the whole old group, but only while the
+                # selected revision is still valid; then fetch a fresh body unconditionally.
+                self.cache.invalidate_vary_group(
+                    group_key, selected_set, revision, vkey, generation=generation
+                )
+                return self._resend_unconditional(request, actions, **kwargs)
+
+        # Same (or no) Vary set: the 304 may be merged, but only while the selected record is
+        # still the exact revision that was read
+        if not self.cache.check_vary_revision(group_key, selected_set, revision, vkey):
+            return self._resend_unconditional(request, actions, **kwargs)
+
+        cached_response = actions.update_revalidated_response(response, cached_response)
+        if not actions.skip_write:
+            # The merge itself re-checks the selected revision inside its write transaction; if it
+            # was superseded in the meantime, the merge is refused and the request is retried
+            accepted = self.cache.merge_vary_response(
+                cached_response, group_key, actions.expires, generation=generation
+            )
+            if not accepted:
+                return self._resend_unconditional(request, actions, **kwargs)
+        elif not self.cache.check_vary_revision(group_key, selected_set, revision, vkey):
+            # Nothing will be written; still avoid returning a superseded body
+            return self._resend_unconditional(request, actions, **kwargs)
+        return cached_response
+
+    def _resend_unconditional(
+        self, request: PreparedRequest, actions: CacheActions, **kwargs
+    ) -> AnyResponse:
+        """Send the request again without the conditional headers that requests-cache added.
+
+        If the retry returns another 304, it is returned directly. A retry returning a normal
+        response is processed exactly like any other new response.
+        """
+        logger.debug('Re-sending request without conditional headers')
+        request = actions.strip_validation_headers(request)
+        # The 304's write/expiration decisions apply to the cache write it was selected for, not
+        # to the retried response; restore the request-level write decision before retrying
+        actions.reset_write_flags()
+        response = super().send(request, **kwargs)
+        actions.update_from_response(response)
+        if response.status_code == 304:
+            return OriginalResponse.wrap_response(response, actions)
+        if not actions.skip_write:
+            self.cache.save_response(
+                response,
+                actions.cache_key,
+                actions.expires,
+                generation=actions.cache_generation,
+                request_headers=actions.request_headers_before_validation,
+            )
+        return OriginalResponse.wrap_response(response, actions)
+
+    def _resend_multi_version(
+        self,
+        request: PreparedRequest,
+        actions: CacheActions,
+        cached_response: CachedResponse,
+        **kwargs,
+    ) -> AnyResponse:
+        """Handle a stale selected version by revalidating it, following the multi-version rules
+        for 304 responses (Vary set changes, superseded revisions, and the unconditional retry).
+        """
+        logger.debug('Stale response; attempting to re-send request')
+        try:
+            response = self._send_and_cache_multi_version(
+                request, actions, cached_response, **kwargs
+            )
+            if (
+                self.settings.stale_if_error
+                and response.status_code not in self.settings.allowable_codes
+            ):
+                response.raise_for_status()
+            return response
+        except Exception:
+            return self._handle_error(cached_response, actions)
 
     def _get_generation_stack(self) -> list:
         """Get (or initialize) this thread's stack of in-flight request generations"""
@@ -340,13 +531,15 @@ class CacheMixin(MIXIN_BASE):
         logger.debug('Using stale response while revalidating')
         actions = args[1] if len(args) > 1 else kwargs.get('actions')
         generation = getattr(actions, 'cache_generation', None)
+        # Optional override, used by the multi-version mode
+        send_func = kwargs.pop('_background_send', self._send_and_cache)
 
         def _resend_in_background():
             # The background thread must keep the parent request's generation instead of
             # re-acquiring a (possibly post-clear) one
             self._get_generation_stack().append(generation)
             try:
-                self._send_and_cache(*args, **kwargs)
+                send_func(*args, **kwargs)
             finally:
                 self._get_generation_stack().pop()
 
@@ -437,6 +630,11 @@ class CachedSession(CacheMixin, OriginalSession):
             be cached. See :ref:`custom-filtering` for details.
         key_fn: Request matching function for generating custom cache keys. See
             :ref:`custom-matching` for details.
+
+    Note:
+        The SQLite backend also accepts a ``multi_version=True`` option, which keeps every
+        ``Vary``-qualified version of a response instead of letting them overwrite each other. See
+        :ref:`multi-version` for details.
     """
 
 
